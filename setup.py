@@ -37,8 +37,10 @@ TEMPLATE_FILES = [
     "premake5.lua",
     "release.bat",
     "readme.md",
+    "source/settings.json",
     "source/resources/Versioninfo.rc",
     "source/resources/VersionInfo.h",
+    "text/en.json",
 ]
 
 # Map from architecture UI label → (architecture token, msbuild_platform, UAL tag, UAL filename)
@@ -72,24 +74,13 @@ SUBMODULE_PREMAKE = {
     "inireader": [
         'includedirs {{ "{path}" }}',
     ],
-    "modupdater": [
-        'includedirs {{ "{path}/dist" }}',
-        'libdirs {{ "{path}/dist" }}',
-        'filter {{ "configurations:Release", "architecture:x86" }}',
-        '   links {{ "libmodupdater_release_win32" }}',
-        'filter {{ "configurations:Release", "architecture:x86_64" }}',
-        '   links {{ "libmodupdater_release_x64" }}',
-        'filter {{ "configurations:Debug", "architecture:x86" }}',
-        '   links {{ "libmodupdater_debug_win32" }}',
-        'filter {{ "configurations:Debug", "architecture:x86_64" }}',
-        '   links {{ "libmodupdater_debug_x64" }}',
-        'filter {{}}',
+    # The shared headers (callbacks.h, gameref.hpp, ModuleList.hpp...) and <asi_settings/...>
+    "FusionFixUtils": [
+        'includedirs {{ "{path}/include" }}',
+        'includedirs {{ "{path}" }}',
     ],
     "spdlog": [
         'includedirs {{ "{path}/include" }}',
-    ],
-    "filewatch": [
-        'includedirs {{ "{path}" }}',
     ],
     "modutils": [
         'includedirs {{ "{path}" }}',
@@ -103,15 +94,14 @@ WELL_KNOWN_SUBMODULES = [
     ("injector",   "external/injector",   "https://github.com/ThirteenAG/injector"),
     ("hooking",    "external/hooking",    "https://github.com/ThirteenAG/Hooking.Patterns"),
     ("inireader",  "external/inireader",  "https://github.com/ThirteenAG/IniReader"),
+    ("FusionFixUtils", "external/FusionFixUtils", "https://github.com/ThirteenAG/FusionFixUtils"),
     ("plugin-sdk", "external/plugin-sdk", "https://github.com/DK22Pac/plugin-sdk"),
-    ("modupdater", "external/modupdater", "https://github.com/ThirteenAG/modupdater"),
     ("spdlog",     "external/spdlog",     "https://github.com/gabime/spdlog"),
-    ("filewatch",  "external/filewatch",  "https://github.com/ThomasMonkman/filewatch"),
     ("modutils",   "external/modutils",   "https://github.com/CookiePLMonster/ModUtils"),
 ]
 
 # Default enabled submodules
-DEFAULT_ENABLED = {"injector", "hooking", "inireader"}
+DEFAULT_ENABLED = {"injector", "hooking", "inireader", "FusionFixUtils"}
 
 # plugin-sdk: available game targets
 # Each entry: (display label, plugin folder, game folder, game define, extra defines, arch)
@@ -209,7 +199,12 @@ def configuration(values: dict) -> dict:
     if license_name not in LICENSE_TEXTS:
         raise ValueError("Choose a supported license.")
     repo = value("repo_url").rstrip("/")
-    tokens = dict(PROJECT_NAME=value("project_name"), REPO_URL=repo,
+    project = value("project_name")
+    game_name = value("game_name", defaults.get("game_name", "")) or project.split(".")[0]
+    fix_title = game_name + (" Widescreen Fix" if "widescreenfix" in project.casefold() else " Fusion Fix")
+    game_exe_name = value("game_exe").replace("\\", "/").rsplit("/", 1)[-1] or "Game.exe"
+    tokens = dict(PROJECT_NAME=project, REPO_URL=repo, GAME_NAME=game_name, FIX_TITLE=fix_title,
+                  GAME_EXE_NAME=game_exe_name,
                   GITHUB_REPO_PATH=_repo_path_from_url(repo), LICENSE_SPDX=LICENSE_TEXTS[license_name],
                   DEFAULT_BRANCH=value("branch", "main"), ARCHITECTURE=arch,
                   MSBUILD_PLATFORM=platform, OUTPUT_KIND="SharedLib", TARGET_EXTENSION=".asi",
@@ -219,6 +214,8 @@ def configuration(values: dict) -> dict:
     for sm in values.get("submodules", []):
         if sm.get("enabled", True):
             submodules.append({key: str(sm.get(key, "")).strip() for key in ("name", "path", "url")})
+    utils = next((sm for sm in submodules if sm["name"] == "FusionFixUtils"), None)
+    tokens["FFU_PATH"] = utils["path"].replace("\\", "/").rstrip("/") if utils else "external/FusionFixUtils"
     cfg = dict(tokens=tokens, submodules=submodules,
                plugin_sdk_game=value("plugin_sdk_game", "GTA III"),
                game_exe=value("game_exe"), steam_app_id=value("steam_app_id"),
@@ -242,6 +239,10 @@ def validate_configuration(cfg: dict) -> list[str]:
         errors.append("Repository URL must be in https://github.com/<owner>/<repo> format.")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", t["PROJECT_NAME"]):
         errors.append("Project name must use letters, digits, dots, underscores or hyphens.")
+    if not re.fullmatch(r"[^\"\\<>{}\x00-\x1f]{1,80}", t["GAME_NAME"]):
+        errors.append("Game name must be 1-80 characters without quotes, backslashes, braces or angle brackets.")
+    if not re.fullmatch(r"[A-Za-z0-9_ .()+-]+\.exe", t["GAME_EXE_NAME"], re.IGNORECASE):
+        errors.append("Game executable must be an .exe file name, optionally with a relative folder.")
     selected = {sm["name"] for sm in cfg["submodules"]}
     missing = DEFAULT_ENABLED - selected if cfg["target"] == "windows" else set()
     if missing:
@@ -688,7 +689,7 @@ def _self_delete(root: Path, emit, deferred: bool = True):
     setup_py = root / "setup.py"
     template_json = root / "template.json"
     # Only remove template-owned resources within this project.
-    for rel in ["setup_emulators.py", "setup_ui.py", "setup_licenses.py"]:
+    for rel in ["setup_emulators.py", "setup_ui.py", "setup_licenses.py", "__pycache__"]:
         target = (root / rel).resolve()
         if root.resolve() not in target.parents:
             raise ValueError("Template cleanup path escaped the project")

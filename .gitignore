@@ -223,6 +223,7 @@ data/**/*.dll
 data/**/*.prx
 data/**/*.elf
 data/**/*.map
+data/**/*.asisettings*.json
 *.o
 *.d
 source/exports.c

@@ -1,5 +1,6 @@
 {
   "project_name": "GameName.FusionFix",
+  "game_name": "",
   "repo_url": "https://github.com/Fusion-Fix/GameName.FusionFix",
   "license_spdx": "MIT",
   "architecture": "x64",
@@ -27,27 +28,21 @@
       "enabled": true
     },
     {
+      "name": "FusionFixUtils",
+      "path": "external/FusionFixUtils",
+      "url": "https://github.com/ThirteenAG/FusionFixUtils",
+      "enabled": true
+    },
+    {
       "name": "plugin-sdk",
       "path": "external/plugin-sdk",
       "url": "https://github.com/DK22Pac/plugin-sdk",
       "enabled": false
     },
     {
-      "name": "modupdater",
-      "path": "external/modupdater",
-      "url": "https://github.com/ThirteenAG/modupdater",
-      "enabled": false
-    },
-    {
       "name": "spdlog",
       "path": "external/spdlog",
       "url": "https://github.com/gabime/spdlog",
-      "enabled": false
-    },
-    {
-      "name": "filewatch",
-      "path": "external/filewatch",
-      "url": "https://github.com/ThomasMonkman/filewatch",
       "enabled": false
     },
     {

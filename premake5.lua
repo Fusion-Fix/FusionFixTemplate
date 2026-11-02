@@ -45,6 +45,17 @@ function setpaths(key, exepath, scriptspath)
    end
 end
 
+-- Checks the settings description and every text file in `textdir` with the validator that the
+-- AsiSettingsValidator project builds; errors fail the build, warnings don't.
+function settings_check(description, textdir)
+   local command = '"' .. path.translate(path.join(_MAIN_SCRIPT_DIR, "build/tools/asi-settings-validate.exe")) .. '" "' ..
+      path.translate(path.join(_MAIN_SCRIPT_DIR, description)) .. '"'
+   for _, text in ipairs(os.matchfiles(path.join(_MAIN_SCRIPT_DIR, textdir, "*.json"))) do
+      command = command .. ' "' .. path.translate(text) .. '"'
+   end
+   return command
+end
+
 newoption {
     trigger     = "with-version",
     value       = "STRING",
@@ -102,6 +113,15 @@ workspace "{{PROJECT_NAME}}"
 
    filter {}
 
+-- The settings validator, run before every build of the plugin
+project "AsiSettingsValidator"
+   kind "ConsoleApp"
+   language "C++"
+   characterset ("Unicode")
+   targetname "asi-settings-validate"
+   targetdir "build/tools"
+   files { "{{FFU_PATH}}/asi_settings/tools/validator.cpp" }
+
 project "{{PROJECT_NAME}}"
    kind "{{OUTPUT_KIND}}"
    language "C++"
@@ -129,6 +149,11 @@ project "{{PROJECT_NAME}}"
    files { "source/**.h", "source/**.hpp", "source/**.cpp", "source/**.hxx", "source/**.ixx" }
    files { "source/resources/Versioninfo.rc" }
    files { "data/**.ini" }
+
+   -- The settings description and its texts, embedded by Settings.rc; a broken description fails the build
+   files { "source/settings.json", "text/*.json", "source/resources/Settings.rc" }
+   dependson { "AsiSettingsValidator" }
+   prebuildcommands { settings_check("source/settings.json", "text") }
 
    -- ##BEGIN_EXTERNAL_SUBMODULES## (managed by setup.py - do not edit this line)
    -- ##END_EXTERNAL_SUBMODULES## (managed by setup.py - do not edit this line)

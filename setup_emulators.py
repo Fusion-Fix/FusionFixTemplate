@@ -19,15 +19,24 @@ if ($Clean) { exit 0 }
 $binary = Join-Path $outputDir '{{PROJECT_NAME}}{{TARGET_EXTENSION}}'
 if (-not (Test-Path -LiteralPath $binary)) { throw "Build did not produce $binary" }
 
-# Replace only a plugin the developer has already installed; preserve its INI.
+# The settings description and its texts next to the plugin, where FusionFixHub and fusionfix.io read them
+$sidecars = @(@{ Source = Join-Path $root 'source/settings.json'; Name = '{{PROJECT_NAME}}.asisettings.json' })
+foreach ($text in Get-ChildItem -LiteralPath (Join-Path $root 'text') -Filter '*.json') { $sidecars += @{ Source = $text.FullName; Name = '{{PROJECT_NAME}}.asisettings.' + $text.BaseName + '.json' } }
+foreach ($sidecar in $sidecars) { Copy-Item -LiteralPath $sidecar.Source -Destination (Join-Path $outputDir $sidecar.Name) -Force }
+
+# Replace only a plugin the developer has already installed; preserve its settings file.
 $envFile = Join-Path $root '.env'
 if (Test-Path -LiteralPath $envFile) {
     foreach ($line in Get-Content -LiteralPath $envFile) {
         if ($line -match '^\s*{{EMULATOR_ENV_KEY}}\s*=\s*(.*?)\s*$') {
             $install = $Matches[1].Trim('"', "'")
             if ($install) {
-                $target = Join-Path $install '{{PLUGIN_SUBDIR}}/{{PROJECT_NAME}}{{TARGET_EXTENSION}}'
-                if (Test-Path -LiteralPath $target) { Copy-Item -LiteralPath $binary -Destination $target -Force }
+                $folder = Join-Path $install '{{PLUGIN_SUBDIR}}'
+                $target = Join-Path $folder '{{PROJECT_NAME}}{{TARGET_EXTENSION}}'
+                if (Test-Path -LiteralPath $target) {
+                    Copy-Item -LiteralPath $binary -Destination $target -Force
+                    foreach ($sidecar in $sidecars) { Copy-Item -LiteralPath $sidecar.Source -Destination (Join-Path $folder $sidecar.Name) -Force }
+                }
             }
         }
     }
@@ -57,6 +66,7 @@ project "{{PROJECT_NAME}}"
    targetdir "data/{{PLUGIN_SUBDIR}}"
    targetextension "{{TARGET_EXTENSION}}"
    files { "source/**.c", "source/**.cpp", "source/**.h", "source/**.hpp", "source/makefile", "source/module.json", "source/exports.exp", "data/**.ini" }
+   files { "source/settings.json", "text/*.json" }
    includedirs { "source/includes", "external/injector/include" }
    files { "external/injector/include/{{HELPER_PLATFORM}}/**.h", "external/injector/include/{{HELPER_PLATFORM}}/**.hpp" }
    local command = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' .. path.getabsolute("build-plugin.ps1") .. '" -Configuration "%{cfg.buildcfg}"'
@@ -121,7 +131,14 @@ Quotes and trailing slashes are optional. The PSP layout assumes a portable PPSS
 `memstick` directory; adjust `PLUGIN_SUBDIR` paths in the build script and package if
 you use another memory-stick location. Regenerate the solution to update the debugger
 path. The default executable is `{{EMULATOR_EXE}}`; select the game in the emulator.
-Builds preserve the installed INI and only replace an existing plugin binary.
+Builds preserve the installed settings file and only replace an existing plugin and its
+settings description.
+
+## Settings
+
+`source/settings.json` describes the settings (FusionFixUtils `asi_settings/SPEC.md`, Console plugins), with its
+texts in `text/<lang>.json`. Builds copy them next to the plugin as `{{PROJECT_NAME}}.asisettings*.json`; the values
+live in `{{PROJECT_NAME}}.cfg` next to the plugin.
 
 ## Shared helpers
 
@@ -163,7 +180,7 @@ _Static_assert(sizeof(MODULE_NAME) - 1 < 28, "PSP module names must be shorter t
 static void Init(void)
 {
     logger.SetPath(PLUGIN_PATH ".log");
-    inireader.SetIniPath(PLUGIN_PATH ".ini");
+    inireader.SetIniPath(PLUGIN_PATH ".cfg");
     char message[] = "{{PROJECT_NAME}} initialized";
     logger.Write(message);
     // Add game-version-checked MIPS patches here; validate every pattern match.
@@ -251,17 +268,18 @@ extern "C" {
 #ifdef __cplusplus
 extern "C" {
 #endif
+#include <ps2/plugin_settings.h>
 int CompatibleCRCList[] = { {{PS2_CRCS}} };
 int PCSX2Data[PCSX2Data_Size] = { 1 };
 char OSDText[OSDStringNum][OSDStringSize] = { { 1 } };
 char PluginData[MaxIniSize] = { 1 };
+// The emulator keeps the settings in <plugin>.cfg next to the plugin; read them with PCSX2F_IniRequest
+PCSX2F_SETTINGS_API();
+uint32_t PCSX2FSettingsFormat = 1;
 
 void init(void)
 {
     logger.SetBuffer(OSDText, OSDStringNum, OSDStringSize);
-    uint32_t size = *(uint32_t*)PluginData;
-    if (size <= sizeof(PluginData) - sizeof(uint32_t))
-        inireader.SetIniPath(PluginData + sizeof(uint32_t), size);
     char message[] = "{{PROJECT_NAME}} initialized";
     logger.Write(message);
     // Identify the supported executable and configure pattern scan bounds before
@@ -328,6 +346,14 @@ extern const PCSX2FModuleContext* PCSX2FContext;
 }
 """,
 }
+
+
+def emulator_settings():
+    """The emulator plugin's settings description; add the plugin's settings to it."""
+    import json
+    description = {'format': 'asi-settings', 'version': '1.0',
+                   'plugin': {'name': '@plugin.name', 'version': '1.0', 'priority': 100}, 'settings': []}
+    return json.dumps(description, indent=2) + '\n'
 
 
 def configure(cfg, target, language, game_module, disc_ids, crcs, base):
@@ -456,16 +482,18 @@ def generate(root, cfg):
         module.update(c_flags=['-ffp-contract=off'], cxx_flags=['-ffp-contract=off'])
     files['source/module.json'] = json.dumps(module, indent=2) + '\n'
     files['readme.md'] = readme
+    files['source/settings.json'] = emulator_settings()
     if target == 'psp':
         files['data/' + tokens['PLUGIN_SUBDIR'] + '/plugin.ini'] = '[options]\ntype = prx\nfilename = {{PROJECT_NAME}}.prx\nversion = 1\nmemory = 93\n\n[games]\n' + ''.join(value + ' = true\n' for value in re.split(r'[,\s]+', cfg['disc_ids'].strip()))
     # Remove only the known native starter, never arbitrary user source files.
-    for rel in ['source/dllmain.cpp', 'source/common.hxx', 'source/common.ixx',
-                'source/includes/callbacks.h', 'source/includes/gameref.hpp', 'source/includes/ModuleList.hpp',
-                'source/resources/VersionInfo.h', 'source/resources/Versioninfo.rc', 'data/plugins/.gitkeep']:
+    for rel in ['source/dllmain.cpp', 'source/common.hxx', 'source/common.ixx', 'source/FixSettings.hpp',
+                'source/resources/VersionInfo.h', 'source/resources/Versioninfo.rc', 'source/resources/Settings.rc',
+                'data/plugins/.gitkeep']:
         (root / rel).unlink(missing_ok=True)
-    plugins = root / 'data/plugins'
-    if plugins.is_dir() and not any(plugins.iterdir()):
-        plugins.rmdir()
+    for rel in ['source/resources', 'data/plugins']:
+        folder = root / rel
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
     (root / 'data' / tokens['PLUGIN_SUBDIR']).mkdir(parents=True, exist_ok=True)
     for rel, text in files.items():
         for key, value in tokens.items():

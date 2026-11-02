@@ -1,9 +1,16 @@
 #include <common.hxx>
+#include "FixSettings.hpp"
 
 import common;
 
+// The settings description for in-game menus, FusionFixHub and fusionfix.io
+ASI_SETTINGS_EXPORT(FixSettings())
+
 void Init()
 {
+    FixSettings();
+    asi_settings::LiveLink::Start();
+
 	//FusionFix::onGameInitEvent()
 	//FusionFix::onGameProcessEvent()
 	
