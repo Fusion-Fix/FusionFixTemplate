@@ -194,7 +194,7 @@ def configuration(values: dict) -> dict:
     vs = value("premake_version", defaults.get("premake_vs_version", "vs2026"))
     if vs not in PREMAKE_VERSIONS:
         raise ValueError("Choose a supported Visual Studio version.")
-    license_name = value("license", defaults.get("license_spdx", "MIT"))
+    license_name = value("license", defaults.get("license_spdx", "GPL-3.0-only"))
     license_name = {"GPL-3.0 license": "GPL-3.0-only", "GPL-3.0": "GPL-3.0-only"}.get(license_name, license_name)
     if license_name not in LICENSE_TEXTS:
         raise ValueError("Choose a supported license.")

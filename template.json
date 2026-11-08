@@ -2,7 +2,7 @@
   "project_name": "GameName.FusionFix",
   "game_name": "",
   "repo_url": "https://github.com/Fusion-Fix/GameName.FusionFix",
-  "license_spdx": "MIT",
+  "license_spdx": "GPL-3.0-only",
   "architecture": "x64",
   "output_kind": "SharedLib",
   "target_extension": ".asi",
