@@ -348,6 +348,308 @@ extern const PCSX2FModuleContext* PCSX2FContext;
 }
 
 
+# Dolphin (GameCube): a Windows x64 plugin in Dolphin's process, built from the native starter, plus a module for the
+# GameCube's processor. The sample targets Resident Evil Code: Veronica X; its disc ID, pattern and hook are examples.
+DOLPHIN_TEMPLATES = {
+    'source/dllmain.cpp': r"""#include <common.hxx>
+#include "FixSettings.hpp"
+
+import common;
+import Game;
+
+// The settings description for in-game menus, FusionFixHub and fusionfix.io
+ASI_SETTINGS_EXPORT(FixSettings())
+
+void Init()
+{
+    FixSettings();
+    asi_settings::LiveLink::Start();
+    Game::Init();
+}
+
+// Dolphin can load several of these plugins. Each one starts right here instead of at the first call of a hooked
+// system function: that hook would be taken out by one plugin while another one's hook still jumps to it.
+extern "C" void __declspec(dllexport) InitializeASI()
+{
+    static std::once_flag flag;
+    std::call_once(flag, Init);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved)
+{
+    if (reason == DLL_PROCESS_ATTACH)
+    {
+        if (!IsUALPresent()) { std::thread(InitializeASI).detach(); }
+    }
+    return TRUE;
+}
+""",
+    'source/Game.ixx': r"""module;
+
+#include <common.hxx>
+#include "FixSettings.hpp"
+#include <dolphin/plugin.h>
+#include "module/ModuleData.h"
+#include "module/ModuleCode.h"
+
+export module Game;
+
+// A thread watches Dolphin's emulated memory. While one of the discs below runs, it puts the module (module/Module.cpp)
+// into the game, finds the places to change by pattern and writes their addresses into the module's data; the module
+// hooks the game there. See dolphin/plugin.h in the injector submodule.
+//
+// Example: Resident Evil Code: Veronica X (USA, GCDE08). MAIN.SkipIntro skips the logo and the title movie. Replace the
+// disc IDs, the pattern, the hook and the setting with the plugin's own.
+
+namespace
+{
+    // The supported discs: the game ID at the start of the disc header
+    constexpr std::string_view DiscIDs[] = { {{DOLPHIN_DISC_IDS}} };
+
+    using namespace DolphinGame;
+
+    class GamePlugin : public DolphinPlugin<ModuleData>
+    {
+        // The game's main program is loaded at the start of the memory
+        static hook::pattern Find(std::string_view bytes)
+        {
+            return hook::pattern(Dolphin::GameMemoryStart, Dolphin::GameMemoryStart + 0x500000, bytes);
+        }
+
+        bool Detect() override
+        {
+            return std::ranges::find(DiscIDs, Dolphin::GameID()) != std::end(DiscIDs);
+        }
+
+        // Until the game has set up its heaps for good, it can give up the heap the module is in, and the module is
+        // loaded again: no hooks before that. Example: this game uses five heaps once its start-up screens are over.
+        static bool HeapsReady()
+        {
+            const auto heaps = Dolphin::Heaps();
+            return heaps.size() == 5 && std::all_of(heaps.begin(), heaps.end(), [](const auto& heap) { return heap.size != 0; });
+        }
+
+        bool IntroHooked() override
+        {
+            return Dolphin::IsHooked(Data().logoCall);
+        }
+
+        void FindIntro() override
+        {
+            // Example: the call of the function that shows the logo and the title movie, after a check whether a demo
+            // follows
+            auto logo = Find("80 0D ? ? 2C 00 00 00 40 82 00 24 ? ? ? ? 2C 03 00 00 41 82 00 5C 3C 60 00 30 38 03 00 08");
+            if (logo.empty() || !HeapsReady())
+                return;
+            Data().logoCall = Address(logo.get_first<uint32_t>(12));
+            SetHooks();
+        }
+
+        // Called while MAIN.DoorSkip, MAIN.UnthrottleEmuDuringDoorSkip or MAIN.LightSyncRGB is on; the example has none
+        void UpdateRooms(bool moduleLoaded, bool retry) override
+        {
+        }
+
+        void Forget() override
+        {
+        }
+    };
+}
+
+export namespace Game
+{
+    void Init()
+    {
+        static auto& plugin = *new GamePlugin;
+        plugin.Start(FixSettings(), Module);
+    }
+}
+""",
+    'source/module/ModuleData.h': r"""#pragma once
+#include <dolphin/module/module.h>
+
+// Shared by the plugin (Game.ixx) and the module (Module.cpp). dolphin/plugin.h uses the fields skipIntro, doorSkip,
+// changes and loading; add the plugin's own fields after them.
+struct ModuleData
+{
+    // Settings, written by the plugin whenever they change
+    GameWord skipIntro;
+    GameWord doorSkip;
+
+    // Addresses in the running game, 0 until the plugin has found them
+    GAME_POINTER(uint32_t, logoCall);   // example: the call of the function that shows the logo and the title movie
+    GameWord changes;                   // counts up when the hooks have to be set (again)
+
+    // Written by the module
+    GameWord loading;                   // 1 while the game loads the next area; the example doesn't report it
+    GameWord logoCalls;                 // example: how often the hook has ended the logo and the title movie
+};
+""",
+    'source/module/Module.cpp': r"""// Runs on the GameCube's processor, inside the game. build-module.ps1 compiles it into ModuleCode.h. The plugin finds
+// the addresses in the running game and writes them into Data; the module hooks the game there.
+// The hook below is an example for Resident Evil Code: Veronica X: replace it with the plugin's own.
+#include <dolphin/module/injector.hpp>
+#include "ModuleData.h"
+
+extern "C"
+{
+    volatile ModuleData Data;
+}
+
+// Example: the function that shows the logo and the title movie returns 1 when they are over
+injector::hook_back<int (*)()> hbLogo;
+int LogoHook()
+{
+    if (Data.skipIntro)
+    {
+        Data.logoCalls = Data.logoCalls + 1;
+        return 1;
+    }
+    return hbLogo.fun();
+}
+
+uint32_t installedChanges;
+
+void ModuleStart()
+{
+}
+
+// Every frame, before the game's frame interrupt handler: sets the hooks when the plugin has found new addresses
+void ModuleFrame()
+{
+    if (installedChanges != Data.changes)
+    {
+        installedChanges = Data.changes;
+        if (Data.logoCall)
+            hbLogo.fun = injector::MakeCALL(Data.logoCall, LogoHook).get();
+    }
+}
+""",
+    'source/module/ModuleCode.h': r"""#pragma once
+
+// Written by build-module.ps1, do not edit
+// Sources: baf448710e8bed12a21b6eb2cc98c691db813cfc8aaebbcd6ed20104bcf2ad3f
+
+inline constexpr uint32_t ModuleCode[] =
+{
+    0x46464D44, 0xBAF44871, 0x00000BA0, 0x00000350, 0x00000378, 0x00000594, 0x7C0802A6, 0x9421FFF0,
+    0x90010014, 0x3C600000, 0x80830568, 0x28040000, 0x4182001C, 0x38630568, 0x80830014, 0x38840001,
+    0x90830014, 0x38600001, 0x48000014, 0x3C600000, 0x80630580, 0x7C6903A6, 0x4E800421, 0x80010014,
+    0x38210010, 0x7C0803A6, 0x4E800020, 0x4E800020, 0x7C0802A6, 0x9421FFF0, 0x3C800000, 0x90010014,
+    0x3C600000, 0x38840568, 0x80A30584, 0x80C4000C, 0x7C053040, 0x41820038, 0x80A4000C, 0x90A30584,
+    0x80640008, 0x28030000, 0x41820024, 0x3C600000, 0x38630568, 0x80630008, 0x3C800000, 0x38840018,
+    0x4800001D, 0x3C800000, 0x90640580, 0x80010014, 0x38210010, 0x7C0803A6, 0x4E800020, 0x7C0802A6,
+    0x9421FFE0, 0x90010024, 0x3CA00000, 0x80C50594, 0x93C10018, 0x7C7E1B78, 0x28060000, 0x93A10014,
+    0x41820054, 0x38650594, 0x38A3FFF8, 0x38600000, 0x7CC903A6, 0x84C5000C, 0x7C06F040, 0x41820010,
+    0x3863000C, 0x4200FFF0, 0x48000020, 0x3CA00000, 0x38A50594, 0x7C651A14, 0x80A3000C, 0x80DE0000,
+    0x7C053040, 0x4182000C, 0x7FC3F378, 0x48000008, 0x38630008, 0x83A30000, 0x57A307CA, 0x6C634800,
+    0x28030001, 0x40820058, 0x7C7E2050, 0x3C830200, 0x7484FC00, 0x40820060, 0x3C804800, 0x60840001,
+    0x546301BA, 0x7C642378, 0x7FC3F378, 0x4800008D, 0x28030000, 0x38600000, 0x40820068, 0x73A30002,
+    0x57A33032, 0x7C633670, 0x5463003A, 0x41820008, 0x3BC00000, 0x7C63F214, 0x48000048, 0x3C800000,
+    0x3864058C, 0x80630004, 0x3CC00000, 0x38A00002, 0x48000018, 0x3C800000, 0x3864058C, 0x80630004,
+    0x3CC00000, 0x38A00003, 0x28030000, 0x38600000, 0x90A60588, 0x4082000C, 0x97C4058C, 0x90A40004,
+    0x83C10018, 0x83A10014, 0x80010024, 0x38210020, 0x7C0803A6, 0x4E800020, 0x54650780, 0x6CA58000,
+    0x28050000, 0x38A00001, 0x4082004C, 0x3CE00000, 0x80C70594, 0x28060000, 0x41820064, 0x39070594,
+    0x7CC903A6, 0x38A00000, 0x3928FFF8, 0x39000000, 0x8549000C, 0x7C0A1840, 0x41820068, 0x38A50001,
+    0x3908000C, 0x4200FFEC, 0x28060080, 0x38A00004, 0x4082002C, 0x3C800000, 0x38C4058C, 0x80C60004,
+    0x28060000, 0x3CC00000, 0x90A60588, 0x408200BC, 0x9464058C, 0x90A40004, 0x480000B0, 0x1CA6000C,
+    0x39070594, 0x7CA82A14, 0x90650004, 0x81030000, 0x91050008, 0x38A60001, 0x90A70594, 0x4800002C,
+    0x3CC00000, 0x38C60594, 0x7CC64214, 0x80E30000, 0x8106000C, 0x7C074040, 0x4182000C, 0x80E30000,
+    0x90E60008, 0x7CA62B78, 0x1CA6000C, 0x3CC00000, 0x38C60594, 0x7CA62A14, 0x9085000C, 0x80A30000,
+    0x7C052040, 0x41820038, 0x54650034, 0x38C30004, 0x7C053040, 0x90830000, 0x4080001C, 0x7C0028AC,
+    0x7C0004AC, 0x7C002FAC, 0x38A50020, 0x7C053040, 0x4180FFEC, 0x7C0004AC, 0x4C00012C, 0x3C600000,
+    0x38A00000, 0x90A30588, 0x7CA32B78, 0x4E800020, 0x7C0802A6, 0x9421FFF0, 0x3C600000, 0x386304F4,
+    0x90010014, 0x4800003D, 0x80010014, 0x38210010, 0x7C0803A6, 0x4E800020, 0x7C0802A6, 0x9421FFF0,
+    0x3C600000, 0x38630070, 0x90010014, 0x48000015, 0x80010014, 0x38210010, 0x7C0803A6, 0x4E800020,
+    0x9421FF00, 0x7C0802A6, 0x90010104, 0x7CA000A6, 0x90A10008, 0x60A52000, 0x7CA00124, 0x4C00012C,
+    0x7CB0E2A6, 0x90A1000C, 0x38A00000, 0x7CB0E3A6, 0xD8010010, 0xF0010080, 0xD8210018, 0xF0210088,
+    0xD8410020, 0xF0410090, 0xD8610028, 0xF0610098, 0xD8810030, 0xF08100A0, 0xD8A10038, 0xF0A100A8,
+    0xD8C10040, 0xF0C100B0, 0xD8E10048, 0xF0E100B8, 0xD9010050, 0xF10100C0, 0xD9210058, 0xF12100C8,
+    0xD9410060, 0xF14100D0, 0xD9610068, 0xF16100D8, 0xD9810070, 0xF18100E0, 0xD9A10078, 0xF1A100E8,
+    0xFC00048E, 0xD80100F0, 0x7C6903A6, 0x4E800421, 0x38A00000, 0x7CB0E3A6, 0xC80100F0, 0xFDFE058E,
+    0xE0010080, 0xC8010010, 0xE0210088, 0xC8210018, 0xE0410090, 0xC8410020, 0xE0610098, 0xC8610028,
+    0xE08100A0, 0xC8810030, 0xE0A100A8, 0xC8A10038, 0xE0C100B0, 0xC8C10040, 0xE0E100B8, 0xC8E10048,
+    0xE10100C0, 0xC9010050, 0xE12100C8, 0xC9210058, 0xE14100D0, 0xC9410060, 0xE16100D8, 0xC9610068,
+    0xE18100E0, 0xC9810070, 0xE1A100E8, 0xC9A10078, 0x80A1000C, 0x7CB0E3A6, 0x80A10008, 0x7CA00124,
+    0x4C00012C, 0x80010104, 0x7C0803A6, 0x38210100, 0x4E800020, 0x7C0802A6, 0x9421FFE0, 0x3C600000,
+    0x3CA00000, 0x38830568, 0x38650568, 0x7C032040, 0x90010024, 0x93A10014, 0x93C10018, 0x41820030,
+    0x7C832050, 0x3884FFFC, 0x5484F0BE, 0x3BC40001, 0x3BA3FFFC, 0x847D0004, 0x7C6903A6, 0x4E800421,
+    0x3BDEFFFF, 0x281E0000, 0x4181FFEC, 0x4BFFFB21, 0x83C10018, 0x83A10014, 0x80010024, 0x38210020,
+    0x7C0803A6, 0x4E800020,
+};
+
+inline constexpr ModuleRelocation ModuleRelocations[] =
+{
+    { ModuleRelocation::High, 0x26, 0x568 },
+    { ModuleRelocation::Low, 0x2A, 0x568 },
+    { ModuleRelocation::Low, 0x36, 0x568 },
+    { ModuleRelocation::High, 0x4E, 0x580 },
+    { ModuleRelocation::Low, 0x52, 0x580 },
+    { ModuleRelocation::High, 0x7A, 0x568 },
+    { ModuleRelocation::High, 0x82, 0x584 },
+    { ModuleRelocation::Low, 0x86, 0x568 },
+    { ModuleRelocation::Low, 0x8A, 0x584 },
+    { ModuleRelocation::Low, 0x9E, 0x584 },
+    { ModuleRelocation::High, 0xAE, 0x568 },
+    { ModuleRelocation::Low, 0xB2, 0x568 },
+    { ModuleRelocation::High, 0xBA, 0x18 },
+    { ModuleRelocation::Low, 0xBE, 0x18 },
+    { ModuleRelocation::High, 0xC6, 0x580 },
+    { ModuleRelocation::Low, 0xCA, 0x580 },
+    { ModuleRelocation::High, 0xEA, 0x594 },
+    { ModuleRelocation::Low, 0xEE, 0x594 },
+    { ModuleRelocation::Low, 0x106, 0x594 },
+    { ModuleRelocation::High, 0x12E, 0x594 },
+    { ModuleRelocation::Low, 0x132, 0x594 },
+    { ModuleRelocation::High, 0x1BE, 0x58C },
+    { ModuleRelocation::Low, 0x1C2, 0x58C },
+    { ModuleRelocation::High, 0x1CA, 0x588 },
+    { ModuleRelocation::High, 0x1D6, 0x58C },
+    { ModuleRelocation::Low, 0x1DA, 0x58C },
+    { ModuleRelocation::High, 0x1E2, 0x588 },
+    { ModuleRelocation::Low, 0x1F2, 0x588 },
+    { ModuleRelocation::Low, 0x1FA, 0x58C },
+    { ModuleRelocation::High, 0x22E, 0x594 },
+    { ModuleRelocation::Low, 0x232, 0x594 },
+    { ModuleRelocation::Low, 0x23E, 0x594 },
+    { ModuleRelocation::High, 0x276, 0x58C },
+    { ModuleRelocation::Low, 0x27A, 0x58C },
+    { ModuleRelocation::High, 0x286, 0x588 },
+    { ModuleRelocation::Low, 0x28A, 0x588 },
+    { ModuleRelocation::Low, 0x292, 0x58C },
+    { ModuleRelocation::Low, 0x2A2, 0x594 },
+    { ModuleRelocation::Low, 0x2BA, 0x594 },
+    { ModuleRelocation::High, 0x2C2, 0x594 },
+    { ModuleRelocation::Low, 0x2C6, 0x594 },
+    { ModuleRelocation::High, 0x2EE, 0x594 },
+    { ModuleRelocation::Low, 0x2F2, 0x594 },
+    { ModuleRelocation::High, 0x33E, 0x588 },
+    { ModuleRelocation::Low, 0x346, 0x588 },
+    { ModuleRelocation::High, 0x35A, 0x4F4 },
+    { ModuleRelocation::Low, 0x35E, 0x4F4 },
+    { ModuleRelocation::High, 0x382, 0x70 },
+    { ModuleRelocation::Low, 0x386, 0x70 },
+    { ModuleRelocation::High, 0x4FE, 0x568 },
+    { ModuleRelocation::High, 0x502, 0x568 },
+    { ModuleRelocation::Low, 0x506, 0x568 },
+    { ModuleRelocation::Low, 0x50A, 0x568 },
+    { ModuleRelocation::Word, 0xC, 0x350 },
+    { ModuleRelocation::Word, 0x10, 0x378 },
+    { ModuleRelocation::Word, 0x14, 0x594 },
+};
+
+inline constexpr ModuleImage Module =
+{
+    ModuleCode, sizeof(ModuleCode), ModuleRelocations, uint32_t(std::size(ModuleRelocations)),
+    0xBA0, 0xBAF44871, 0x568, 0x18,
+};
+""",
+}
+
+# The injector revision the sample module (ModuleCode.h) was compiled with
+DOLPHIN_INJECTOR_REVISION = '7c3378664ddf398df3944852d15047f14f46d8d0'
+
+
 def emulator_settings():
     """The emulator plugin's settings description; add the plugin's settings to it."""
     import json
@@ -360,6 +662,13 @@ def configure(cfg, target, language, game_module, disc_ids, crcs, base):
     cfg.update(target=target, language=language, game_module=game_module,
                disc_ids=disc_ids, crcs=crcs, base=base)
     if target == 'windows':
+        return cfg
+    if target == 'dolphin':
+        # A native x64 plugin; the submodules hold the helpers the build needs
+        cfg.update(run_git_sm=True, steam_app_id='', game_exe=cfg['game_exe'] or 'Dolphin.exe')
+        cfg['tokens'].update(ARCHITECTURE='x64', MSBUILD_PLATFORM='x64', UAL_TAG='x64-latest', UAL_FILENAME='version-x64.zip',
+            EMULATOR_ENV_KEY='DOLPHIN_DIR',
+            DOLPHIN_DISC_IDS=', '.join('"' + value + '"' for value in re.split(r'[,\s]+', disc_ids.strip()) if value))
         return cfg
     psp = target == 'psp'
     sdk = 'pspsdk' if psp else 'ps2sdk'
@@ -393,6 +702,13 @@ def validate(cfg):
         crcs = re.split(r'[,\s]+', cfg['crcs'].strip())
         if not crcs or any(not re.fullmatch(r'(?:0x)?[A-Fa-f0-9]{8}', value) or int(value, 16) == 0 for value in crcs):
             errors.append('Enter nonzero eight-digit PS2 game CRCs, separated by commas.')
+    if cfg['target'] == 'dolphin':
+        ids = re.split(r'[,\s]+', cfg['disc_ids'].strip())
+        if not ids or any(not re.fullmatch(r'[A-Z0-9]{6}', value) for value in ids):
+            errors.append('Enter GameCube disc IDs such as GCDE08, separated by commas.')
+        names = {sm['name'] for sm in cfg['submodules']}
+        if 'plugin-sdk' in names:
+            errors.append('plugin-sdk is for Windows games, not for Dolphin plugins.')
     return errors
 
 
@@ -505,3 +821,99 @@ def generate(root, cfg):
     text = workflow.read_text(encoding='utf-8')
     text = re.sub(r'    - name: Download Ultimate ASI Loader\n.*?(?=    - name: Pack binaries)', '', text, flags=re.S)
     workflow.write_text(text, encoding='utf-8')
+
+
+def dolphin_injector(cfg):
+    sm = next((sm for sm in cfg['submodules'] if sm['name'] == 'injector'), None)
+    return sm['path'].replace('\\', '/').rstrip('/') if sm else 'external/injector'
+
+
+def generate_dolphin(root, cfg, run_git, emit):
+    """Turns the native starter into a Dolphin plugin. Runs after the native setup of premake5.lua."""
+    import json
+    import subprocess
+    tokens = cfg['tokens']
+    injector = dolphin_injector(cfg)
+    if not (root / injector / 'include/dolphin/plugin.h').is_file():
+        raise RuntimeError('The injector submodule has no Dolphin helpers; update it to a newer revision.')
+    for rel, text in DOLPHIN_TEMPLATES.items():
+        for key, value in tokens.items():
+            text = text.replace('{{' + key + '}}', value)
+        dest = root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding='utf-8')
+
+    # The example setting; dolphin/plugin.h reads MAIN.SkipIntro, MAIN.DoorSkip, MAIN.UnthrottleEmuDuringDoorSkip and
+    # MAIN.LightSyncRGB, a setting the description doesn't have is off
+    settings = {'format': 'asi-settings', 'version': '1.0', 'plugin': {'name': '@plugin.name', 'priority': 100},
+                'settings': [{'id': 'MAIN.SkipIntro', 'type': 'bool', 'default': 1, 'label': '@SkipIntro',
+                              'description': '@SkipIntro.description', 'apply': 'live',
+                              'presets': {'vanilla': 0, 'recommended': 1, 'enhanced': 1}}]}
+    (root / 'source/settings.json').write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+    text_file = root / 'text/en.json'
+    texts = json.loads(text_file.read_text(encoding='utf-8'))
+    texts.update({'SkipIntro': 'Skip intro', 'SkipIntro.description': 'Skips the logo and the title movie at start-up.'})
+    text_file.write_text(json.dumps(texts, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+    lua = root / 'premake5.lua'
+    text = lua.read_text(encoding='utf-8')
+    at = text.index('   -- Set GAME_DIR in .env')
+    block = '\n'.join([
+        '   -- Dolphin: dolphin.h finds Dolphin\'s speed limit flag with kananlib, from the injector submodule',
+        '   defines { "BDDISASM_HAS_MEMSET", "BDDISASM_HAS_VSNPRINTF" }',
+        f'   files {{ "{injector}/kananlib/include/utility/**.hpp", "{injector}/kananlib/src/**.cpp" }}',
+        f'   files {{ "{injector}/bddisasm/bddisasm/*.c", "{injector}/bddisasm/bdshemu/*.c" }}',
+        f'   includedirs {{ "{injector}/kananlib/include", "{injector}/bddisasm/inc", "{injector}/bddisasm/bddisasm/include" }}',
+        f'   files {{ "{injector}/include/dolphin/*.h", "{injector}/include/dolphin/*.hpp", "{injector}/include/dolphin/module/*.h", "{injector}/include/dolphin/module/*.hpp" }}',
+        '   -- The module for the GameCube\'s processor is checked in compiled (source/module/ModuleCode.h). After a change of',
+        f'   -- its sources, run {injector}/include/dolphin/module/build-module.ps1 with this -Source and -Output, without -Check.',
+        '   filter "files:source/module/**.cpp"',
+        '      buildaction "None"',
+        '   filter {}',
+        f'   prebuildcommands {{ \'powershell -NoProfile -ExecutionPolicy Bypass -File "\' .. path.getabsolute("{injector}/include/dolphin/module/build-module.ps1") .. \'" -Source "\' .. path.getabsolute("source/module/Module.cpp") .. \'" -Output "\' .. path.getabsolute("source/module/ModuleCode.h") .. \'" -Check\' }}',
+        '', ''])
+    tail = text[at:].replace('-- Set GAME_DIR in .env for local deployment; supply the game executable to debug it.',
+                             '-- Set DOLPHIN_DIR in .env to deploy builds and to start Dolphin from Visual Studio.', 1)
+    text = text[:at] + block + tail.replace('setpaths("GAME_DIR",', 'setpaths("DOLPHIN_DIR",', 1)
+    lua.write_text(text, encoding='utf-8')
+
+    readme = root / 'readme.md'
+    text = readme.read_text(encoding='utf-8')
+    for old, new in [
+        ('> A fix/enhancement mod for [Game Name].', '> A fix/enhancement mod for [Game Name] (GameCube) in the Dolphin emulator, Windows x64.'),
+        ('2. Extract the archive into the game root directory.\n3. Launch the game.',
+         '2. Extract the archive into the Dolphin folder, next to `Dolphin.exe`. It contains the ASI loader\n'
+         '   (`version.dll`) and the plugin.\n3. Start the game in Dolphin.'),
+        ('GAME_DIR=C:/Games/GameName', 'DOLPHIN_DIR=C:/Emulators/Dolphin'),
+        ('To launch the game from Visual Studio', 'To start Dolphin from Visual Studio'),
+        ('setpaths("GAME_DIR", "Game.exe", "plugins/")', 'setpaths("DOLPHIN_DIR", "Dolphin.exe", "plugins/")'),
+        ('GAME_DIR', 'DOLPHIN_DIR'),
+        ('## Contributing',
+         '## GameCube module\n\n'
+         'The plugin puts a small module into the running game: `source/module/Module.cpp`, compiled for the\n'
+         'GameCube\'s processor into `source/module/ModuleCode.h`. The compiled header is checked in, so builds need\n'
+         'no extra compiler. After changing the module, compile it again as described in\n'
+         '[contributing.md](contributing.md#dolphin-gamecube-setup).\n\n## Contributing'),
+    ]:
+        text = text.replace(old, new)
+    readme.write_text(text, encoding='utf-8')
+
+    # The checked-in module must match the module sources of the injector submodule. If they have changed since the
+    # sample was compiled, the submodule is checked out at the revision the sample was compiled with.
+    def module_current():
+        result = subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                                 str(root / injector / 'include/dolphin/module/build-module.ps1'),
+                                 '-Source', str(root / 'source/module/Module.cpp'),
+                                 '-Output', str(root / 'source/module/ModuleCode.h'), '-Check'],
+                                capture_output=True, text=True)
+        return result.returncode == 0
+    if not module_current():
+        emit('Injector module sources differ from the sample module; checking out ' + DOLPHIN_INJECTOR_REVISION[:7])
+        for args in (['-C', str(root / injector), 'checkout', '--quiet', DOLPHIN_INJECTOR_REVISION],
+                     ['-C', str(root / injector), 'submodule', 'update', '--init', '--recursive']):
+            ok, out = run_git(args, root)
+            if not ok:
+                raise RuntimeError('Could not check out the injector revision of the sample module: ' + out)
+        if not module_current():
+            raise RuntimeError('The sample module does not match the injector submodule.')
+    emit('Dolphin plugin sources written')

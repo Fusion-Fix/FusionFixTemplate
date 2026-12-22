@@ -44,9 +44,10 @@ setpaths("GAME_DIR", "Game.exe", "plugins/")
 The setup GUI can also set the relative game executable, plugin subdirectory and
 optional Steam App ID. Deployment and packaging use the selected subdirectory.
 
-The setup GUI also creates PSP and PCSX2F plugins in C or C++, downloading helper
-files from GitHub and adding the SDK as a submodule. See the
-[emulator setup notes](contributing.md#psp--pcsx2f-setup).
+The setup GUI also creates PSP and PCSX2F plugins in C or C++, with the helpers from
+the injector submodule and the SDK as a submodule, and Dolphin plugins for GameCube games.
+See the [emulator setup notes](contributing.md#psp--pcsx2f-setup) and the
+[Dolphin setup notes](contributing.md#dolphin-gamecube-setup).
 ## Contributing
 
 Pull requests are welcome. Please open an issue first to discuss what you would like to change.
@@ -57,8 +58,8 @@ See [contributing.md](contributing.md) for workflow and reverse-engineering note
 [{{LICENSE_SPDX}}](license)
 
 Run `python setup.py` to open the local setup wizard in your browser (Python 3.9+,
-no extra packages). Choose Windows ASI, PSP PRX or PCSX2F ELF first, then name the
-project. The repository URL follows the name until edited manually. Review the
+no extra packages). Choose Windows ASI, PSP PRX, PCSX2F ELF or Dolphin (GameCube) first,
+then name the project. The repository URL follows the name until edited manually. Review the
 settings before initializing; use **Done** or **Exit setup** to close the local server.
 
 License choices cover all 13 templates returned by GitHub’s repository license picker,

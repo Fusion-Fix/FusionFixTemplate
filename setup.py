@@ -182,12 +182,12 @@ def configuration(values: dict) -> dict:
     def value(name, default=""):
         return str(values.get(name, default)).strip()
     target = value("target", "windows")
-    if target not in {"windows", "psp", "pcsx2"}:
-        raise ValueError("Choose Windows ASI, PSP PRX, or PCSX2F ELF.")
+    if target not in {"windows", "psp", "pcsx2", "dolphin"}:
+        raise ValueError("Choose Windows ASI, PSP PRX, PCSX2F ELF or Dolphin (GameCube).")
     language = value("language", "C")
     if language not in {"C", "C++"}:
         raise ValueError("Choose C or C++.")
-    arch = value("architecture", defaults.get("architecture", "x64"))
+    arch = "x64" if target == "dolphin" else value("architecture", defaults.get("architecture", "x64"))
     if arch not in {"x86", "x64"}:
         raise ValueError("Choose x86 or x64.")
     _, platform, ual_tag, ual_filename = ARCH_PRESETS[_arch_label(arch)]
@@ -224,8 +224,9 @@ def configuration(values: dict) -> dict:
     for name, default in [("run_git_sm", True), ("run_commit", True), ("enable_signing", False),
                           ("has_embpdb", True)]:
         cfg[name] = bool(values.get(name, default))
+    disc_ids = value("gc_disc_ids") if target == "dolphin" else value("disc_ids")
     return setup_emulators.configure(cfg, target, language, value("game_module"),
-                                     value("disc_ids"), value("crcs"), "")
+                                     disc_ids, value("crcs"), "")
 
 
 def validate_configuration(cfg: dict) -> list[str]:
@@ -244,7 +245,8 @@ def validate_configuration(cfg: dict) -> list[str]:
     if not re.fullmatch(r"[A-Za-z0-9_ .()+-]+\.exe", t["GAME_EXE_NAME"], re.IGNORECASE):
         errors.append("Game executable must be an .exe file name, optionally with a relative folder.")
     selected = {sm["name"] for sm in cfg["submodules"]}
-    missing = DEFAULT_ENABLED - selected if cfg["target"] == "windows" else set()
+    native = cfg["target"] in {"windows", "dolphin"}
+    missing = DEFAULT_ENABLED - selected if native else set()
     if missing:
         errors.append("Windows starter requires: " + ", ".join(sorted(missing)))
     if "plugin-sdk" in selected:
@@ -257,7 +259,7 @@ def validate_configuration(cfg: dict) -> list[str]:
     if cfg.get("steam_app_id") and not cfg["steam_app_id"].isdigit():
         errors.append("Steam App ID must contain digits only.")
     subdir = cfg["script_subdir"].replace("\\", "/")
-    if cfg["target"] == "windows" and subdir and (not re.fullmatch(r"[A-Za-z0-9_ ./-]+", subdir) or ".." in subdir.split("/") or subdir.startswith("/")):
+    if native and subdir and (not re.fullmatch(r"[A-Za-z0-9_ ./-]+", subdir) or ".." in subdir.split("/") or subdir.startswith("/")):
         errors.append("Plugin subdirectory must be a relative folder within the game directory.")
     exe = cfg.get("game_exe", "")
     if any(c in exe for c in '\"\r\n'):
@@ -285,7 +287,8 @@ def apply_configuration(cfg: dict, emit):
     """Apply a validated configuration. Runs on the local server worker thread."""
     tokens = cfg["tokens"]
     license_content = _license_content(tokens["LICENSE_SPDX"], emit, tokens["PROJECT_NAME"] + " contributors")
-    if cfg["target"] != "windows":
+    native = cfg["target"] in {"windows", "dolphin"}
+    if not native:
         setup_emulators.initialize_submodules(SCRIPT_DIR, cfg, run_git, emit)
     elif cfg["run_git_sm"]:
         _initialize_submodules(SCRIPT_DIR, cfg["submodules"], emit)
@@ -303,10 +306,12 @@ def apply_configuration(cfg: dict, emit):
     _write_license_file(SCRIPT_DIR / "license", tokens["LICENSE_SPDX"], emit, license_content)
 
     # 2. Inject submodule premake lines
-    if cfg["target"] == "windows":
+    if native:
         configure_windows(SCRIPT_DIR, cfg)
         _inject_premake_submodules(SCRIPT_DIR / "premake5.lua", cfg["submodules"],
                                   cfg.get("plugin_sdk_game", ""), emit)
+        if cfg["target"] == "dolphin":
+            setup_emulators.generate_dolphin(SCRIPT_DIR, cfg, run_git, emit)
     else:
         setup_emulators.generate(SCRIPT_DIR, cfg)
     _configure_ci_submodules(SCRIPT_DIR / ".github/workflows/msvc.yml",

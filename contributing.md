@@ -33,13 +33,13 @@ or C++. Supply the PSP internal game module and disc IDs, or PS2 game CRCs.
 PS2 bases are assigned at load time. The local game path is the emulator directory, stored in `.env`
 as `PPSSPP_DIR` or `PCSX2F_DIR`.
 
-Setup downloads only the selected platform's injection, pattern, INI and logging
-helpers from a pinned WidescreenFixesPack GitHub revision. PS2 projects use the
-updated SDK's `plugins/build-module.ps1` and shared module runtime; the SDK license is retained.
-It preserves their licenses. No `template-assets` directory is needed. Internet
-access and Git are required: setup always adds and initializes `external/pspsdk`
-or `external/ps2sdk` as a real submodule, even if the Windows submodule checkbox
-is unchecked. Download or SDK failures stop setup before template rewriting.
+The injection, pattern, INI and logging helpers come from the `external/injector`
+submodule (`include/psp` or `include/ps2`); setup copies their license to
+`licenses/EmulatorHelpers.txt`. PS2 projects use the SDK's `plugins/build-module.ps1`
+and shared module runtime; the SDK license is kept in `licenses/PS2SDK.txt`. Internet
+access and Git are required: setup always adds and initializes `external/injector` and
+`external/pspsdk` or `external/ps2sdk` as real submodules, even if the Windows submodule
+checkbox is unchecked. Submodule failures stop setup before the template is rewritten.
 Generated CI checks out submodules recursively and invokes the same SDK build
 through Visual Studio. It excludes Windows plugin-sdk and ASI Loader steps.
 
@@ -59,6 +59,57 @@ plugins, not host emulator graphics/input plugins.
 
 Setup removes redundant `.gitkeep` files from populated project folders, while preserving
 placeholders for empty folders and leaving submodule contents untouched.
+
+## Dolphin (GameCube) setup
+
+Run `python setup.py`, choose **Dolphin** and enter the GameCube disc IDs (six characters,
+such as `GCDE08`). The plugin is a Windows x64 ASI that runs in Dolphin's process. It is
+built like the Windows target: run `premake5.bat`, open the solution and build Release or
+Debug. The helpers come from `include/dolphin` in the `external/injector` submodule;
+`dolphin.h` also uses kananlib and bddisasm, which are submodules of the injector.
+
+The sample targets Resident Evil Code: Veronica X (USA, `GCDE08`) and skips its logo and
+title movie while **Skip intro** is on. Replace the disc IDs, the pattern, the hook and the
+setting with the plugin's own:
+
+- `source/Game.ixx` runs in Dolphin: it checks the disc ID, finds the code to change by
+  pattern in the emulated memory and writes the addresses into the module's data.
+- `source/module/Module.cpp` runs on the GameCube's processor inside the game and hooks the
+  game at those addresses.
+- `source/module/ModuleData.h` is the data both sides share.
+
+`include/dolphin/plugin.h` describes when the plugin searches and when the module sets its
+hooks. Set hooks only after the game has set up its heaps for good: before that the game
+can give up the heap the module is in.
+
+### Compiling the module
+
+`source/module/ModuleCode.h` is the compiled module. It is checked in, so builds and CI need
+no extra compiler. Every build runs `build-module.ps1 -Check`, which fails when `Module.cpp`,
+the headers next to it or the injector's module sources have changed since the header was
+written. To compile the module again:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File external/injector/include/dolphin/module/get-zig.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File external/injector/include/dolphin/module/build-module.ps1 -Source source/module/Module.cpp -Output source/module/ModuleCode.h
+```
+
+`get-zig.ps1` downloads Zig 0.17.1 from ziglang.org, checks its SHA-256 hash and unpacks it
+into `external/injector/include/dolphin/module/zig/`, which git ignores. `build-module.ps1`
+runs it by itself when Zig is missing. Commit the new `ModuleCode.h`. When the injector's
+module sources change, compile the module again after updating the submodule. Setup checks
+the sample against the injector submodule; if the injector's module sources have changed
+since the sample was compiled, setup checks out the injector revision the sample was
+compiled with.
+
+### Installing and debugging
+
+Put the x64 Ultimate ASI Loader next to `Dolphin.exe` as `version.dll`, and the plugin in
+the plugin folder chosen in setup (`plugins/` by default). Release packages from CI contain
+both. The plugin writes its settings to `<project>.cfg` next to it. Set `DOLPHIN_DIR` in
+`.env` (setup writes it when you supply the Dolphin directory) so that builds replace an
+installed plugin and Visual Studio starts `Dolphin.exe` for debugging. Several Dolphin
+plugins can be installed together; each one acts only while one of its discs runs.
 
 ## Contributor License Agreement
 
